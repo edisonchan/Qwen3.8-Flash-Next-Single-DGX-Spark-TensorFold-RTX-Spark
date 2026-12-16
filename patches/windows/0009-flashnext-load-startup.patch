@@ -2895,19 +2895,6 @@ index a08ed0a..e631a15 100644
          }
          return sink.put(std.mem.sliceAsBytes(out));
      }
-diff --git a/zig/tests/cuda/contract_nvfp4_fact.zig b/zig/tests/cuda/contract_nvfp4_fact.zig
-index 741751d..fb69dbe 100644
---- a/zig/tests/cuda/contract_nvfp4_fact.zig
-+++ b/zig/tests/cuda/contract_nvfp4_fact.zig
-@@ -408,7 +408,7 @@ pub const Experts = struct {
-         } else if (fact and self.kind == .control) {
-             try self.k.runPrompt(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1);
-         } else if (fact and self.tile != null) {
--            try self.tile.?.run(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1);
-+            try self.tile.?.run(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1, .{});
-         } else if (fact) {
-             try self.k.runFact(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1);
-         } else try self.k.run(self.rig.s, epi, in, self.layer(), self.plan, out, items, -1);
 diff --git a/zig/tests/cuda/flashnext_dense_hc_tests.zig b/zig/tests/cuda/flashnext_dense_hc_tests.zig
 index 7afa56c..8a7fed2 100644
 --- a/zig/tests/cuda/flashnext_dense_hc_tests.zig
@@ -2963,27 +2950,3 @@ index e201ae5..602be2b 100644
          try check.expect(cuda.qmmf.planFor(most, l.*, false).sk != cuda.qmmf.planFor(most, w.*, false).sk, what ++ ": the unpinned cut slices K its own way", .{});
      }
      var rows: []const u16 = &.{};
-diff --git a/zig/tests/cuda/nvfp4_fact_tests.zig b/zig/tests/cuda/nvfp4_fact_tests.zig
-index d120eac..3336dce 100644
---- a/zig/tests/cuda/nvfp4_fact_tests.zig
-+++ b/zig/tests/cuda/nvfp4_fact_tests.zig
-@@ -102,7 +102,7 @@ pub fn run(gpu: check.Gpu) !void {
-     const router = try cuda.grouped.Router.resolve(mod);
-     var kernels = try fx.load(gpu.d, @intCast(try gpu.ctx.attribute(.multiprocessor_count)));
-     defer kernels.unload();
--    var tile_k = try cuda.experts_tile.Tile.load(gpu.d, @intCast(try gpu.ctx.attribute(.multiprocessor_count)), .both);
-+    var tile_k = try cuda.experts_tile.Tile.load(gpu.d, @intCast(try gpu.ctx.attribute(.multiprocessor_count)), .both, .off);
-     defer tile_k.unload();
-     const act = [3]u64{ try r.out(pairs_most * width * 2), try r.out(pairs_most * width * 2), try r.out(pairs_most * width * 2) };
-     const out = [3]u64{ try r.out(pairs_most * d * 4), try r.out(pairs_most * d * 4), try r.out(pairs_most * d * 4) };
-@@ -116,8 +116,8 @@ pub fn run(gpu: check.Gpu) !void {
-             const items = cuda.grouped.maxItems(pairs, experts + 1, t);
-             try router.route(r.s, dp, pairs, experts + 1, t, plan);
-             if (form == 2) {
--                try tile_k.run(r.s, .up, .{ .x = dx, .stride = d, .slots = slots }, owned.view(), plan, act[form], items, experts);
--                try tile_k.run(r.s, .down_f32, .{ .x = act[form], .stride = width }, owned.view(), plan, out[form], items, experts);
-+                try tile_k.run(r.s, .up, .{ .x = dx, .stride = d, .slots = slots }, owned.view(), plan, act[form], items, experts, .{});
-+                try tile_k.run(r.s, .down_f32, .{ .x = act[form], .stride = width }, owned.view(), plan, out[form], items, experts, .{});
-             } else {
-                 const f = if (form == 0) &fx.run else &fx.runFact;
-                 try f(&kernels, r.s, .up, .{ .x = dx, .stride = d, .slots = slots }, owned.view(), plan, act[form], items, experts);
