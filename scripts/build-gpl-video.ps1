@@ -111,7 +111,9 @@ foreach ($pair in @(@($wheel, $PyAvWheelUrl, $PyAvWheelSha), @($ffTar, $FfSrcUrl
   $dest = $pair[0]
   if ((-not (Test-Path -LiteralPath $dest)) -or $Force) {
     Say "downloading $([System.IO.Path]::GetFileName($dest)) ..."
-    & curl -sSfL -o $dest $pair[1]
+    # curl.exe, never bare curl: under PowerShell 5.1 'curl' resolves to the
+    # Invoke-WebRequest alias and -sSfL is not its parameter (works only in pwsh 7).
+    & curl.exe -sSfL -o $dest $pair[1]
     if ($LASTEXITCODE -ne 0) { throw "download failed: $($pair[1])" }
   }
   $got = Get-Sha256 $dest

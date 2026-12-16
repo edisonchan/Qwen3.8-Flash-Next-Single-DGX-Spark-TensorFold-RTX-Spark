@@ -429,17 +429,20 @@ finally:
 # ---------------------------------------------------------------- 5. VIDEO (native)
 function Invoke-Video {
   if ($SkipVideo) { Say 'video stage skipped (-SkipVideo)'; return }
-  $vargs = @('-ProjectRoot', $ProjectRoot, '-ZigExe', $ZigExe, '-Jobs', "$Jobs")
+  # Hashtable splatting, not array splatting: PowerShell binds an ARRAY splat (@vargs)
+  # by POSITION (about_Splatting), so '-ZigExe <path>' landed in -Jobs as a positional
+  # string and every video-stage run died at parameter binding. A hashtable binds by name.
+  $vargs = @{ ProjectRoot = $ProjectRoot; ZigExe = $ZigExe; Jobs = $Jobs }
   & (Join-Path $PSScriptRoot 'scripts\build-gpl-video.ps1') @vargs
   Ok 'FFmpeg video stack assembled natively (wheel DLLs + source headers + zig dlltool import libs)'
 }
 
 # ---------------------------------------------------------------- 6. ENGINE (+ install DLLs into dist)
 function Invoke-Engine {
-  $eargs = @('-ZigExe', $ZigExe, '-Nvcc', $Nvcc, '-VsBuildTools', $VsBuildTools, '-Jobs', "$Jobs")
-  if ($NoClean) { $eargs += '-NoClean' }
-  if ($SkipPatches) { $eargs += '-SkipPatches' }
-  if ($SkipVideo) { $eargs += '-SkipVideo' }
+  $eargs = @{ ZigExe = $ZigExe; Nvcc = $Nvcc; VsBuildTools = $VsBuildTools; Jobs = $Jobs }
+  if ($NoClean) { $eargs['NoClean'] = $true }
+  if ($SkipPatches) { $eargs['SkipPatches'] = $true }
+  if ($SkipVideo) { $eargs['SkipVideo'] = $true }
   & (Join-Path $PSScriptRoot 'scripts\build.ps1') @eargs
   if (-not (Test-Path -LiteralPath $EngineExe)) { throw "engine build finished but $EngineExe is missing" }
   Ok "engine: $EngineExe"
