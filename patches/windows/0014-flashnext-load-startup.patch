@@ -938,10 +938,10 @@ index 4338ef4..974aaf8 100644
  
  /// The lane matmul's view of a packed per-tensor FP8 projection.
 diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
-index ed4702d..f9933f5 100644
+index c42a612..f76c57f 100644
 --- a/zig/src/cuda/qmmf.zig
 +++ b/zig/src/cuda/qmmf.zig
-@@ -384,20 +384,97 @@ pub const Lane = struct {
+@@ -400,20 +400,97 @@ pub const Lane = struct {
      }
  };
  
@@ -1049,6 +1049,37 @@ index ed4702d..f9933f5 100644
  }
  
  test "bf16 packing puts each lane's b0 and b1 pairs where the m16n8k16 B fragment reads them" {
+diff --git a/zig/src/families/flashnext/cuda_head2.zig b/zig/src/families/flashnext/cuda_head2.zig
+index dd34062..9a9ed14 100644
+--- a/zig/src/families/flashnext/cuda_head2.zig
++++ b/zig/src/families/flashnext/cuda_head2.zig
+@@ -103,17 +103,18 @@ pub const Head2 = struct {
+                 for (w.r0..w.r1) |i| w.failed = w.failed or !rowBound(w.bytes, w.words, w.scales, w.biases, w.c, i);
+             }
+         };
+-        const threads = 16;
+-        var works: [threads]Work = undefined;
+-        var handles: [threads]?std.Thread = @splat(null);
+-        for (&works, &handles, 0..) |*w, *h, t| {
+-            w.* = .{ .bytes = bytes, .words = words, .scales = scales, .biases = biases, .c = c, .r0 = vocab * t / threads, .r1 = vocab * (t + 1) / threads };
+-            h.* = std.Thread.spawn(.{}, Work.run, .{w}) catch blk: {
+-                w.run();
++        const worker_cap = 20;
++        const threads = @min(@min(std.Thread.getCpuCount() catch worker_cap, worker_cap), @max(1, vocab / 1024));
++        var works: [worker_cap]Work = undefined;
++        var handles: [worker_cap]?std.Thread = @splat(null);
++        for (0..threads) |t| {
++            works[t] = .{ .bytes = bytes, .words = words, .scales = scales, .biases = biases, .c = c, .r0 = vocab * t / threads, .r1 = vocab * (t + 1) / threads };
++            handles[t] = std.Thread.spawn(.{}, Work.run, .{&works[t]}) catch blk: {
++                works[t].run();
+                 break :blk null;
+             };
+         }
+-        for (handles) |h| if (h) |th| th.join();
++        for (handles[0..threads]) |h| if (h) |th| th.join();
+         for (works) |w| if (w.failed) return error.UnexpectedTensor;
+         const h2 = try gpa.create(Head2);
+         errdefer gpa.destroy(h2);
 diff --git a/zig/src/families/flashnext/cuda_lanes_bytes.zig b/zig/src/families/flashnext/cuda_lanes_bytes.zig
 index ba1a163..87a8830 100644
 --- a/zig/src/families/flashnext/cuda_lanes_bytes.zig
@@ -1542,7 +1573,7 @@ index 37062a6..83707b6 100644
      return wt.uploadQ4(a, d, words, scales, biases, n, wt.dims / 8);
  }
 diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
-index b1a8921..72e9930 100644
+index d52bf00..7ba0086 100644
 --- a/zig/src/families/flashnext/cuda_ple.zig
 +++ b/zig/src/families/flashnext/cuda_ple.zig
 @@ -1,6 +1,7 @@
@@ -2005,7 +2036,7 @@ index 90336a2..548b583 100644
      return p;
  }
 diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
-index 0f64844..cc948ae 100644
+index 8950b67..659dc75 100644
 --- a/zig/src/families/flashnext/cuda_prompt.zig
 +++ b/zig/src/families/flashnext/cuda_prompt.zig
 @@ -111,6 +111,8 @@ pub const Engine = struct {
@@ -2014,10 +2045,10 @@ index 0f64844..cc948ae 100644
      head_q: Q4,
 +    /// During a load: the BF16 lm_head bytes read once for the dense head, in the MTP draft head's hands until it is done.
 +    head_raw: ?[]u8 = null,
+     /// The two-stage verify head (cuda_head2.zig), null: off.
+     head2: ?*@import("cuda_head2.zig").Head2,
      eos: i64,
-     layers: [layers_n]Layer,
-     n_layers: usize,
-@@ -162,12 +164,31 @@ pub const Engine = struct {
+@@ -164,12 +166,31 @@ pub const Engine = struct {
          errdefer for (e.layers[0..e.n_layers]) |*l| l.free(gpa);
          e.model_dir = try gpa.dupe(u8, model_dir);
          errdefer gpa.free(e.model_dir);
@@ -2050,7 +2081,7 @@ index 0f64844..cc948ae 100644
          } else {
              const scales = try e.store.tensor(embed.scales_name);
              const biases = try e.store.tensor(embed.biases_name);
-@@ -178,9 +199,29 @@ pub const Engine = struct {
+@@ -180,9 +201,29 @@ pub const Engine = struct {
          e.mixer = try loadHc(gpa, driver, &e.store, "language_model.model.hyper_connection_mixer", false);
          errdefer e.mixer.free();
          const head_tensor = try e.store.tensor("language_model.lm_head.weight");
@@ -2081,18 +2112,23 @@ index 0f64844..cc948ae 100644
          } else {
              if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
              var buf: [80]u8 = undefined;
-@@ -192,6 +233,10 @@ pub const Engine = struct {
-             e.head_q = try uploadQ4(gpa, driver, head_w.w, head_w.s, head_w.b, vocab, dims / 8);
-         }
+@@ -196,9 +237,14 @@ pub const Engine = struct {
          errdefer e.head_q.free();
+         e.head2 = null;
+         if (head_tensor.dtype == .bf16 and world == 1 and !(try @import("cuda_head.zig").enabled()) and @import("cuda_head2.zig").enabled()) {
+-            e.head2 = try @import("cuda_head2.zig").Head2.load(gpa, driver, head_tensor.bytes);
++            const hbytes = if (head_raw) |b| b else head_tensor.bytes;
++            e.head2 = try @import("cuda_head2.zig").Head2.load(gpa, driver, hbytes);
+             @import("cuda_head2.zig").current = e.head2;
+         }
 +        if (head_raw) |b| {
 +            if (world == 1) e.head_raw = b else gpa.free(b);
 +            head_raw = null;
 +        }
+         errdefer if (e.head2) |h2| h2.free(gpa);
          var pack_mod = try cuda.Module.load(driver, cuda.kernels.experts_pack);
          defer pack_mod.unload();
-         const pack_fn = try pack_mod.function(weights.pack_symbol);
-@@ -226,6 +271,7 @@ pub const Engine = struct {
+@@ -234,6 +280,7 @@ pub const Engine = struct {
      }
  
      pub fn deinit(e: *Engine) void {
@@ -2100,7 +2136,7 @@ index 0f64844..cc948ae 100644
          e.round_graph.clear();
          e.graphs.clear(e.gpa);
          e.pockets.deinit();
-@@ -242,6 +288,19 @@ pub const Engine = struct {
+@@ -251,6 +298,19 @@ pub const Engine = struct {
          e.gpa.destroy(e);
      }
  
@@ -2895,6 +2931,32 @@ index a08ed0a..e631a15 100644
          }
          return sink.put(std.mem.sliceAsBytes(out));
      }
+diff --git a/zig/tests/cuda/contract_nvfp4_fact.zig b/zig/tests/cuda/contract_nvfp4_fact.zig
+index 741751d..fb69dbe 100644
+--- a/zig/tests/cuda/contract_nvfp4_fact.zig
++++ b/zig/tests/cuda/contract_nvfp4_fact.zig
+@@ -408,7 +408,7 @@ pub const Experts = struct {
+         } else if (fact and self.kind == .control) {
+             try self.k.runPrompt(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1);
+         } else if (fact and self.tile != null) {
+-            try self.tile.?.run(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1);
++            try self.tile.?.run(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1, .{});
+         } else if (fact) {
+             try self.k.runFact(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1);
+         } else try self.k.run(self.rig.s, epi, in, self.layer(), self.plan, out, items, -1);
+diff --git a/zig/tests/cuda/contract_nvfp4_tile.zig b/zig/tests/cuda/contract_nvfp4_tile.zig
+index 12d5467..13ea0b7 100644
+--- a/zig/tests/cuda/contract_nvfp4_tile.zig
++++ b/zig/tests/cuda/contract_nvfp4_tile.zig
+@@ -20,7 +20,7 @@ pub const Group = struct {
+         errdefer self.four.unload();
+         self.one = try cuda.experts.Nvfp4Experts.loadWarps(gpu.d, sms, 1);
+         errdefer self.one.unload();
+-        self.tile = try cuda.experts_tile.Tile.load(gpu.d, sms, .both);
++        self.tile = try cuda.experts_tile.Tile.load(gpu.d, sms, .both, .off);
+         errdefer self.tile.unload();
+         self.b32 = try cuda.experts32.Nvfp4b32Experts.load(gpu.d, sms);
+         errdefer self.b32.unload();
 diff --git a/zig/tests/cuda/flashnext_dense_hc_tests.zig b/zig/tests/cuda/flashnext_dense_hc_tests.zig
 index 7afa56c..8a7fed2 100644
 --- a/zig/tests/cuda/flashnext_dense_hc_tests.zig
@@ -2950,3 +3012,27 @@ index e201ae5..602be2b 100644
          try check.expect(cuda.qmmf.planFor(most, l.*, false).sk != cuda.qmmf.planFor(most, w.*, false).sk, what ++ ": the unpinned cut slices K its own way", .{});
      }
      var rows: []const u16 = &.{};
+diff --git a/zig/tests/cuda/nvfp4_fact_tests.zig b/zig/tests/cuda/nvfp4_fact_tests.zig
+index d120eac..3336dce 100644
+--- a/zig/tests/cuda/nvfp4_fact_tests.zig
++++ b/zig/tests/cuda/nvfp4_fact_tests.zig
+@@ -102,7 +102,7 @@ pub fn run(gpu: check.Gpu) !void {
+     const router = try cuda.grouped.Router.resolve(mod);
+     var kernels = try fx.load(gpu.d, @intCast(try gpu.ctx.attribute(.multiprocessor_count)));
+     defer kernels.unload();
+-    var tile_k = try cuda.experts_tile.Tile.load(gpu.d, @intCast(try gpu.ctx.attribute(.multiprocessor_count)), .both);
++    var tile_k = try cuda.experts_tile.Tile.load(gpu.d, @intCast(try gpu.ctx.attribute(.multiprocessor_count)), .both, .off);
+     defer tile_k.unload();
+     const act = [3]u64{ try r.out(pairs_most * width * 2), try r.out(pairs_most * width * 2), try r.out(pairs_most * width * 2) };
+     const out = [3]u64{ try r.out(pairs_most * d * 4), try r.out(pairs_most * d * 4), try r.out(pairs_most * d * 4) };
+@@ -116,8 +116,8 @@ pub fn run(gpu: check.Gpu) !void {
+             const items = cuda.grouped.maxItems(pairs, experts + 1, t);
+             try router.route(r.s, dp, pairs, experts + 1, t, plan);
+             if (form == 2) {
+-                try tile_k.run(r.s, .up, .{ .x = dx, .stride = d, .slots = slots }, owned.view(), plan, act[form], items, experts);
+-                try tile_k.run(r.s, .down_f32, .{ .x = act[form], .stride = width }, owned.view(), plan, out[form], items, experts);
++                try tile_k.run(r.s, .up, .{ .x = dx, .stride = d, .slots = slots }, owned.view(), plan, act[form], items, experts, .{});
++                try tile_k.run(r.s, .down_f32, .{ .x = act[form], .stride = width }, owned.view(), plan, out[form], items, experts, .{});
+             } else {
+                 const f = if (form == 0) &fx.run else &fx.runFact;
+                 try f(&kernels, r.s, .up, .{ .x = dx, .stride = d, .slots = slots }, owned.view(), plan, act[form], items, experts);

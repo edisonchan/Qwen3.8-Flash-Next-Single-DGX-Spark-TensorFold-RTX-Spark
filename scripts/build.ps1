@@ -29,6 +29,11 @@ if ($Jobs -le 0) { $Jobs = [int](${env:NUMBER_OF_PROCESSORS}) ; if ($Jobs -le 0)
 function Say { param([string]$Message) Write-Host "[build] $Message" }
 
 # ---------------------------------------------------------------- 1. source checkout inside the project
+# Git's "dubious ownership" guard kills every git call when the checkout was made by a
+# different SID (system reset rewrites the ACL owner). Trust it before any git operation.
+if (Test-Path -LiteralPath (Join-Path $Tensorfold '.git')) {
+  & $git config --global --add safe.directory $Tensorfold 2>$null
+}
 if (-not (Test-Path -LiteralPath (Join-Path $Tensorfold 'build.zig'))) {
   Say "fetching TensorFold $TfRef into $Tensorfold"
   New-Item -ItemType Directory -Force -Path $Tensorfold | Out-Null
@@ -39,14 +44,18 @@ if (-not (Test-Path -LiteralPath (Join-Path $Tensorfold 'build.zig'))) {
   & $git -C $Tensorfold checkout -q --detach FETCH_HEAD
 }
 & $git -C $Tensorfold config core.autocrlf false
-$head = (& $git -C $Tensorfold rev-parse HEAD).Trim()
+$head = (& $git -C $Tensorfold rev-parse HEAD 2>$null)
+if (-not $head) {
+  throw "git rev-parse failed in $Tensorfold (run: git config --global --add safe.directory $Tensorfold)"
+}
+$head = $head.Trim()
 if ($head -ne $TfRef) { Say "WARNING: checkout is $head, recipe patches target $TfRef" }
 Say "TensorFold $head"
 
 # ---------------------------------------------------------------- 2. patches (LF-normalized Windows copies)
 if (-not $SkipPatches) {
+  # apply-patches.ps1 is a PowerShell script: failures throw, they do not set $LASTEXITCODE.
   & (Join-Path $PSScriptRoot 'apply-patches.ps1') -Tensorfold $Tensorfold
-  if ($LASTEXITCODE -ne 0) { throw 'apply-patches.ps1 failed' }
 }
 
 # ---------------------------------------------------------------- 3. toolchain

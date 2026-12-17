@@ -133,7 +133,7 @@ Binaries shipped in this package, with their upstream source and license:
 
 | File | Upstream | Version | License | Obtained from |
 | --- | --- | --- | --- | --- |
-| `tensorfold-native.exe` | TensorFold (Ash Hart & contributors) | v1.2.7 (`93a2e93ecebff8aa52b88e58c5dd222516e69c5f`) + this repository's `patches/windows/0001..0008` | Apache-2.0 / early MIT | built from source locally by `build.ps1` (Zig 0.17.0 + VS2022 ARM64 + CUDA 13.4.3) |
+| `tensorfold-native.exe` | TensorFold (Ash Hart & contributors) | v1.2.7 (`93a2e93ecebff8aa52b88e58c5dd222516e69c5f`) + this repository's `patches/windows/0001..0014` + `0015-windows-adaptation` | Apache-2.0 / early MIT | built from source locally by `build.ps1` (Zig 0.17.0 + VS2022 ARM64 + CUDA 13.4.3) |
 | `turbojpeg.dll` | libjpeg-turbo | 3.1.1 (vc-arm64 release) | BSD-3-Clause (IJG) | https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.1/libjpeg-turbo-3.1.1-vc-arm64.exe |
 | `pdfium.dll` | PDFium (pdfium-binaries) | chromium/7725 | BSD-3-Clause + sub-licenses | https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/7725/pdfium-win-arm64.tgz |
 | `tfgrammar.dll` | xgrammar (MLC-AI), bundles dlpack | 0.2.8 | Apache-2.0 | https://pypi.org/project/xgrammar/ (win_arm64 wheel) |

@@ -1,4 +1,4 @@
-﻿# One-command, from-scratch build of the Qwen3.8-Flash-Next NVFP4 recipe on Windows 11 ARM64.
+# One-command, from-scratch build of the Qwen3.8-Flash-Next NVFP4 recipe on Windows 11 ARM64.
 #
 # WHAT THIS SCRIPT PRODUCES
 #   The repository provides scripts, patches and docs. This script recreates everything the
@@ -55,6 +55,7 @@ param(
   [switch]$NoAutoSetup,
   [switch]$InstallZig,
   [switch]$InstallVsBt,
+  [switch]$InstallGit,
   [switch]$SkipVideo,
   [switch]$SkipRuntime,
   [switch]$ForceRuntime,
@@ -201,7 +202,7 @@ function Invoke-Preflight {
       $zigRoot = Split-Path -Parent $ZigExe
       $zigZip = Join-Path $env:TEMP 'zig-aarch64-windows-0.17.0.zip'
       Say "downloading Zig 0.17.0 -> $zigZip (deploy dir $zigRoot)"
-      & curl -sSfL -o $zigZip $zigUrl
+      & curl.exe -sSfL -o $zigZip $zigUrl
       if ($LASTEXITCODE -ne 0) {
         Miss "Zig download failed (curl exit $LASTEXITCODE): $zigUrl"
         Say "Check network/proxy and disk space, then re-run. Manual install is also fine: menu [8] hint above."
@@ -241,30 +242,38 @@ function Invoke-Preflight {
              ForEach-Object { @((Join-Path $_.FullName 'bin\Hostx64\arm64\cl.exe'),
                                 (Join-Path $_.FullName 'bin\Hostarm64\arm64\cl.exe')) } |
              Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-  if ((Test-Path -LiteralPath $devShell) -and $armCl) {
+  # Windows SDK (UCRT headers): nvcc's host pass runs cl, which needs
+  # Windows Kits\10\Include\<ver>\ucrt\corecrt.h. VSBT can be installed without
+  # any SDK; the gap only surfaces later as nvcc C1083 - so detect it here.
+  $sdkInc = @('C:\Program Files (x86)\Windows Kits\10\Include', 'C:\Program Files\Windows Kits\10\Include') |
+            Where-Object { Test-Path -LiteralPath $_ } |
+            ForEach-Object { Get-ChildItem -LiteralPath $_ -Directory -ErrorAction SilentlyContinue } |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'ucrt\corecrt.h') } |
+            Sort-Object Name -Descending | Select-Object -First 1
+  if ((Test-Path -LiteralPath $devShell) -and $armCl -and $sdkInc) {
     Ok "VS2022 BuildTools native ARM64: $armCl"
+    Ok "Windows SDK UCRT headers: $($sdkInc.FullName)"
   } else {
-    Miss "VS2022 Build Tools native ARM64 tools missing under $VsBuildTools"
+        if ($armCl -and -not $sdkInc) {
+      Miss "Windows SDK missing (no Windows Kits\10\Include\*\ucrt\corecrt.h): nvcc host compile would fail with C1083 corecrt.h"
+    } else {
+      Miss "VS2022 Build Tools native ARM64 tools missing under $VsBuildTools"
+    }
     $btExe = 'https://aka.ms/vs/17/release/vs_buildtools.exe'
     $btArgs = @('--quiet', '--wait', '--norestart',
                 '--add', 'Microsoft.VisualStudio.Workload.VCTools',
-                '--add', 'Microsoft.VisualStudio.Component.VC.Tools.ARM64')
+                '--add', 'Microsoft.VisualStudio.Component.VC.Tools.ARM64',
+                '--add', 'Microsoft.VisualStudio.Component.Windows11SDK.26100')
     Say "Command to install (requires an elevated prompt):"
     Say "  vs_buildtools.exe $($btArgs -join ' ')"
     if ($auto -or $InstallVsBt) {
-      $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
-                 ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-      if (-not $isAdmin) {
-        Say "NOT ELEVATED: cannot install VS Build Tools silently without admin rights."
-        Say "Re-run PowerShell as Administrator, or run the command above manually."
-        $fail = $true
-      } else {
-        $btLocal = Join-Path $env:TEMP 'vs_buildtools.exe'
-        Say "downloading VS Build Tools bootstrapper -> $btLocal"
-        & curl -sSfL -o $btLocal $btExe
-        if ($LASTEXITCODE -ne 0) { throw "VS Build Tools bootstrapper download failed: $btExe" }
-        Say "installing VS2022 ARM64 build tools (silent; this can take several minutes)"
-        $p = Start-Process -FilePath $btLocal -ArgumentList $btArgs -Wait -PassThru
+      $btLocal = Join-Path $env:TEMP 'vs_buildtools.exe'
+      Say "downloading VS Build Tools bootstrapper -> $btLocal"
+      & curl.exe -sSfL -o $btLocal $btExe
+      if ($LASTEXITCODE -ne 0) { throw "VS Build Tools bootstrapper download failed: $btExe" }
+      Say "installing VS2022 ARM64 build tools (elevated silent; accept the UAC prompt)"
+      try {
+        $p = Start-Process -FilePath $btLocal -ArgumentList $btArgs -Verb RunAs -Wait -PassThru -ErrorAction Stop
         if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
           Miss "VS Build Tools installer exited $($p.ExitCode) (3010 = reboot required, acceptable)"; $fail = $true
         } else {
@@ -272,13 +281,59 @@ function Invoke-Preflight {
           $fail = $true   # even on success, require a fresh shell before continuing
           Say "Restart PowerShell and re-run build.ps1 to pick up the new toolchain."
         }
+        Remove-Item -LiteralPath $btLocal -Force -ErrorAction SilentlyContinue
+      } catch {
+        Say "NOT ELEVATED: UAC declined or elevation failed; VS Build Tools not installed."
+        Say "Re-run PowerShell as Administrator, or run: vs_buildtools.exe $($btArgs -join ' ')"
+        $fail = $true
       }
     } else {
       $fail = $true
     }
   }
 
-  # ---- (c) CUDA Toolkit 13.4 (prompt only, never install) -------------------------
+  # ---- (c) Git for Windows (winget silent install; includes grep/sed/bash tools) --
+  # Only runs when explicitly requested (-InstallGit, wired to menu [7]->[6]); the full
+  # build never installs git on its own.
+  # PATH refresh: winget updates the MACHINE PATH in the registry, but this process (and
+  # every child it spawns) inherited the environment block from menu.bat's session, so
+  # Get-Command still misses git in the same menu session. Re-read Machine+User PATH from
+  # the registry, refresh this process' block, and re-check -- no shell restart needed.
+  if ($InstallGit) {
+    $gitCmd = Get-Command git.exe -ErrorAction SilentlyContinue
+    if ($gitCmd) {
+      Ok "Git already installed: $($gitCmd.Source)"
+    } else {
+      Say "installing Git for Windows via winget (silent, unattended)"
+      $p = Start-Process -FilePath 'winget' -ArgumentList @('install', '--id', 'Git.Git', '--exact', '--silent',
+             '--accept-package-agreements', '--accept-source-agreements') -Wait -PassThru
+      if ($p.ExitCode -ne 0) { Miss "winget Git install exited $($p.ExitCode)"; $fail = $true }
+    }
+    if (-not (Get-Command git.exe -ErrorAction SilentlyContinue)) {
+      # Refresh the session environment from the registry (Machine + User PATH).
+      $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+      $userPath    = [Environment]::GetEnvironmentVariable('Path', 'User')
+      $env:Path = ($machinePath + ';' + $userPath).Trim(';')
+      # Refresh this script's own process block so child powershell processes inherit it.
+      $envBlock = [System.Diagnostics.Process]::GetCurrentProcess().StartInfo.EnvironmentVariables
+      if ($null -ne $envBlock) { $envBlock['Path'] = $env:Path }
+      if (Get-Command git.exe -ErrorAction SilentlyContinue) {
+        Ok "Git installed and visible after PATH refresh: $((Get-Command git.exe).Source)"
+      } else {
+        Ok "Git installed (PATH refresh missed it; git.exe is at C:\Program Files\Git\cmd\git.exe)"
+        Say "If the toolchain check still misses git, reopen the menu session once."
+        $fail = $true
+      }
+    } elseif ($gitCmd) {
+      Ok "Git already installed: $($gitCmd.Source)"
+    } else {
+      Ok "Git installed and on PATH: $((Get-Command git.exe).Source)"
+    }
+    Say "single-tool install mode: complete (skipped other checks)."
+    return
+  }
+
+  # ---- (d) CUDA Toolkit 13.4 (prompt only, never install) -------------------------
   if (Test-Path -LiteralPath $Nvcc) {
     Ok "CUDA 13.4 nvcc: $Nvcc"
   } else {
@@ -292,6 +347,12 @@ function Invoke-Preflight {
   # ---- generic PATH tools ---------------------------------------------------------
   foreach ($t in @('git', 'python', 'curl', 'tar')) {
     if (Get-Command $t -ErrorAction SilentlyContinue) { Ok "$t on PATH" }
+    elseif ($t -eq 'git') {
+      Miss "git not on PATH"
+      Say "Fix from the menu: [7] -> [6] Git for Windows (winget silent install). Then reopen this shell."
+      Say "Manual fix: winget install --id Git.Git --exact --silent --accept-package-agreements --accept-source-agreements"
+      $fail = $true
+    }
     else { Miss "$t not on PATH"; $fail = $true }
   }
 
@@ -320,6 +381,12 @@ function Invoke-Preflight {
 
 # ---------------------------------------------------------------- 2. SOURCE
 function Invoke-Source {
+  # Git's "dubious ownership" guard fires whenever the checkout was cloned by a
+  # different account (or the ACL owner got rewritten by a system reset), which kills
+  # every git call here. Mark the checkout as trusted before any git operation runs.
+  if (Test-Path -LiteralPath (Join-Path $Tensorfold '.git')) {
+    & git config --global --add safe.directory $Tensorfold 2>$null
+  }
   if (Test-Path -LiteralPath (Join-Path $Tensorfold 'build.zig')) {
     Say "TensorFold source already present at $Tensorfold"
   } else {
@@ -334,7 +401,11 @@ function Invoke-Source {
     & $git -C $Tensorfold checkout -q --detach FETCH_HEAD
     & $git -C $Tensorfold config core.autocrlf false
   }
-  $head = (& git -C $Tensorfold rev-parse HEAD).Trim()
+  $head = (& git -C $Tensorfold rev-parse HEAD)
+  if (-not $head) {
+    throw "git rev-parse failed in $Tensorfold (run: git config --global --add safe.directory $Tensorfold)"
+  }
+  $head = $head.Trim()
   if ($head -ne $TfRef) { Say "WARNING: checkout is $head, recipe patches target $TfRef" }
   Ok "TensorFold $head"
 }
@@ -342,8 +413,10 @@ function Invoke-Source {
 # ---------------------------------------------------------------- 3. PATCHES
 function Invoke-Patches {
   if ($SkipPatches) { Say 'patches skipped (-SkipPatches)'; return }
+  # apply-patches.ps1 is a PowerShell script: its failures surface as thrown exceptions,
+  # NOT through $LASTEXITCODE (that only reflects the last native command, often stale 0).
+  # Let exceptions propagate; ErrorActionPreference=Stop makes them fatal here.
   & (Join-Path $PSScriptRoot 'scripts\apply-patches.ps1') -Tensorfold $Tensorfold
-  if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) { throw 'apply-patches.ps1 failed' }
   Ok 'Windows patches applied'
 }
 
@@ -356,7 +429,12 @@ function Invoke-Runtime {
   New-Item -ItemType Directory -Force -Path $OptionalLibs | Out-Null
   $tmp = Join-Path $ProjectRoot '.work\runtime-dl'
   New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-  $python = (Get-Command python.exe -ErrorAction Stop).Source
+  # Preflight checks `python`, so resolve the actual command the same way; python.exe
+  # alone misses installs that only expose `python` (Microsoft Store / some venv shims).
+  $pythonCmd = Get-Command python.exe -ErrorAction SilentlyContinue
+  if (-not $pythonCmd) { $pythonCmd = Get-Command python -ErrorAction SilentlyContinue }
+  if (-not $pythonCmd) { throw 'python not found on PATH (needed to extract runtime DLLs)' }
+  $python = $pythonCmd.Source
   $extractPy = Join-Path $tmp 'extract.py'
   # PY: archive path, dest path, case-insensitive glob of the member to find
   @'
@@ -401,7 +479,7 @@ finally:
     $archive = Join-Path $tmp ([System.IO.Path]::GetFileName($it.Url))
     if (-not (Test-Path -LiteralPath $archive)) {
       Say "downloading $($it.Name) from $($it.Url)"
-      & curl -sSfL -o $archive $it.Url
+      & curl.exe -sSfL -o $archive $it.Url
       if ($LASTEXITCODE -ne 0) { throw "download failed: $($it.Url)" }
     }
     $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -461,8 +539,11 @@ function Invoke-Verify {
   foreach ($name in @('turbojpeg.dll', 'pdfium.dll', 'tfgrammar.dll', 'libwebpdecoder.dll')) {
     if (-not (Test-Path -LiteralPath (Join-Path $lib $name))) { Miss "runtime DLL not installed in dist: $name" }
   }
-  $caps = & $EngineExe capabilities --json | ConvertFrom-Json
-  if ($LASTEXITCODE -ne 0) { throw 'capabilities --json failed' }
+  # Capture first, then check the exit code: if the engine crashes, ConvertFrom-Json would
+  # try to parse empty/partial output and throw a confusing parse error instead of the real one.
+  $capsText = & $EngineExe capabilities --json 2>&1
+  if ($LASTEXITCODE -ne 0) { throw "capabilities --json failed (exit $LASTEXITCODE): $($capsText -join ' ')" }
+  $caps = $capsText | ConvertFrom-Json
   Ok "engine=$($caps.engine) version=$($caps.version) chip=$($caps.chip) backends=$($caps.backends)"
 }
 

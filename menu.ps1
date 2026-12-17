@@ -1,4 +1,4 @@
-﻿# menu.ps1 -- the one interactive entry point for the Windows ARM64 release.
+# menu.ps1 -- the one interactive entry point for the Windows ARM64 release.
 # Everything below asks instead of expecting command-line arguments; the underlying
 # scripts (start.ps1 / stop.ps1 / scripts\download-model.ps1 / scripts\build-gpl-video.ps1 /
 # build.ps1) keep their full CLI, this file only drives them.
@@ -240,7 +240,7 @@ function Save-ZigDirToEnv {
 function Do-ToolchainCheck {
   Write-Host ''
   Write-Host (L '  Toolchain check (detect only, nothing is downloaded)' '  工具链检测（只检测，不下载不安装）')
-  Write-Host (L '  checks Zig 0.17.0 / VS2022 BuildTools ARM64 / CUDA 13.4 / git, python, curl, tar' '  检查 Zig 0.17.0 / VS2022 BuildTools ARM64 / CUDA 13.4 / git、python、curl、tar')
+  Write-Host (L '  checks Zig 0.17.0 / VS2022 BuildTools ARM64 + Windows SDK (UCRT) / CUDA 13.4 / git, python, curl, tar' '  检查 Zig 0.17.0 / VS2022 BuildTools ARM64 + Windows SDK（UCRT 头）/ CUDA 13.4 / git、python、curl、tar')
   [void](Run-Child (Join-Path $Root 'build.ps1') (@('-PreflightOnly') + @(Get-BuildZigArgs)))
 }
 
@@ -253,13 +253,13 @@ function Do-ToolchainCheck {
 # a restart to see it (which is why NVCC is persisted into .env_windows as the reliable path).
 function Do-CudaInstall {
   $vers = @(
-    @{ key = '13.4'; url = 'https://developer.download.nvidia.com/compute/cuda/13.4.3/local_installers/cuda_13.4.3_windows_arm64.exe'
+    @{ key = '13.4'; url = 'https://developer.download.nvidia.com/compute/cuda/13.4.3/local_installers/cuda_13.4.3_windows_arm64.exe'; hash = 'd06297dbafea315be2c39c4c13121154'
        note = (L 'repo-pinned (nvcc default path ...CUDA\v13.4)' '本仓库固定版本（nvcc 默认路径 ...CUDA\v13.4）') },
-    @{ key = '13.5'; url = 'https://developer.download.nvidia.com/compute/cuda/13.5.0/local_installers/cuda_13.5.0_windows_arm64.exe'
+    @{ key = '13.5'; url = 'https://developer.download.nvidia.com/compute/cuda/13.5.0/local_installers/cuda_13.5.0_windows_arm64.exe'; hash = 'f7eb876fe50ec432ab36b139eda8e3f6'
        note = (L 'newer; build.ps1 picks it up via the NVCC path persisted below' '更新版本；构建经下方持久化的 NVCC 路径选用') }
   )
   Write-Host (L '  CUDA Toolkit for Windows ARM64 (official installer, silent):' '  CUDA Toolkit (Windows ARM64，官方安装器，静默安装):')
-  foreach ($v in $vers) { Write-Host ('    [{0}] install CUDA {1}  ({2}; ' + (L 'several GB download' '数 GB 下载') + ')' -f ($vers.IndexOf($v) + 1), $v.key, $v.note) }
+  foreach ($v in $vers) { Write-Host (('    [{0}] install CUDA {1}  ({2}; ' + (L 'several GB download' '约 GB 下载') + ')') -f ($vers.IndexOf($v) + 1), $v.key, $v.note) }
   Write-Host (L '    [3] official links only (download + install by hand)' '    [3] 只显示官方链接（自行下载安装）')
   Write-Host ('    [0] ' + (L 'back' '返回'))
   $c = (Read-Host ('  ' + (L 'choice' '选择'))).Trim()
@@ -268,6 +268,9 @@ function Do-CudaInstall {
     Write-Host '    13.4: https://developer.nvidia.com/cuda-13-4-3-download-archive?target_os=Windows&target_arch=arm64&target_version=11&target_type=exe_local'
     Write-Host '    13.5: https://developer.nvidia.com/cuda-downloads?target_os=Windows&target_arch=arm64'
     Write-Host (L '  Manual silent install once downloaded:  cuda_13.4.3_windows_arm64.exe -s -n' '  下载后手动静默安装：  cuda_13.4.3_windows_arm64.exe -s -n')
+    Write-Host '    official MD5 lists:'
+    Write-Host '      13.4: https://developer.download.nvidia.com/compute/cuda/13.4.3/docs/sidebar/md5sum.txt'
+    Write-Host '      13.5: https://developer.download.nvidia.com/compute/cuda/13.5.0/docs/sidebar/md5sum.txt'
     return
   }
   $idx = 0
@@ -277,13 +280,34 @@ function Do-CudaInstall {
   $exe = Join-Path $env:TEMP (Split-Path $url -Leaf)
   Write-Host ''
   Say ((L 'downloading' '下载中') + " CUDA $($v.key): $url")
-  # curl.exe (shipped with Windows) -L follow redirect -C - resume, --retry for flaky links
-  & curl.exe -L -C - --retry 5 --retry-delay 2 -o "$exe" -- $url 2>&1 | ForEach-Object { Write-Host "  $_" }
+  # curl.exe in a background job; single-line progress polled every 5s (no scroll)
+  # quiet download: curl runs in a job; one updating progress line, no scroll
+  $job = Start-Job -ScriptBlock {param($u, $o) & curl.exe -sS -L -C - --retry 5 --retry-delay 2 -o $o -- $u 2>&1 | Out-Null; Write-Output $LASTEXITCODE} -ArgumentList $url, $exe
+  while ($job.State -eq 'Running') {
+    Start-Sleep -Seconds 5
+    $size = if (Test-Path -LiteralPath $exe) { (Get-Item -LiteralPath $exe).Length } else { 0 }
+    if ($size -gt 0) { Write-Host ("`r  " + (L 'downloaded so far' '' ) + ' {0:N2} GB' -f ($size / 1GB)) -NoNewline }
+  }
+  Write-Host ''
+  $dlExit = [int](Receive-Job -Job $job -Wait | Select-Object -Last 1)
+  Remove-Job $job -Force
+  $LASTEXITCODE = $dlExit
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe)) {
     SayErr ((L 'download failed; install manually from the links above' '下载失败，请用上方链接手动下载') + "  curl exit=$LASTEXITCODE")
     return
   }
   Say ((L 'downloaded' '下载完成') + ": $exe  ($([math]::Round((Get-Item -LiteralPath $exe).Length / 1GB, 2)) GB)")
+  # verify MD5 against NVIDIA's official checksum (md5sum.txt); keep the file on mismatch
+  $official = $v.hash
+  $local = (Get-FileHash -LiteralPath $exe -Algorithm MD5).Hash.ToLower()
+  Say ((L 'verifying MD5 against the official checksum' '正在对照官方 MD5 校验安装包') + ": $official")
+  if ($local -ne $official) {
+    SayErr ((L 'MD5 MISMATCH; installer kept for manual inspection:' 'MD5 不匹配；安装包已保留供人工检查：') + "  $exe")
+    SayErr "  expected: $official"
+    SayErr "  actual:   $local"
+    return
+  }
+  Say (L 'MD5 verified OK' 'MD5 校验通过')
   Say (L 'elevated silent install starting (-s -n); accept the UAC prompt...' '即将提权静默安装（-s -n），请在 UAC 弹窗确认...')
   try {
     $p = Start-Process -FilePath $exe -ArgumentList '-s', '-n' -Verb RunAs -Wait -PassThru -ErrorAction Stop
@@ -299,6 +323,8 @@ function Do-CudaInstall {
   } else {
     Say (L 'install finished (exit 0)' '安装完成（exit 0）')
   }
+  # cleanup: the multi-GB installer is no longer needed after a successful install
+  Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
   $nvcc = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$($v.key)\bin\nvcc.exe"
   if (Test-Path -LiteralPath $nvcc) {
     Say ((L 'nvcc detected' '已检测到 nvcc') + ": $nvcc")
@@ -310,13 +336,136 @@ function Do-CudaInstall {
   }
 }
 
+function Do-WinSdkInstall {
+  # Standalone Windows SDK install: the SDK MSI is fully transparent - printed
+  # command line, separate from VS BuildTools, so a failed/aborted run never
+  # hides inside a VS component transaction.
+  Write-Host ''
+  Write-Host (L '  Windows SDK standalone install (UCRT headers needed by nvcc host compile)' '  单独安装 Windows SDK（nvcc host 编译必需的 UCRT 头）')
+  # official standalone SDK bootstrapper: winsdksetup.exe for 10.0.28000 (latest, matches Win11 26H2-era OS on RTX Spark)
+  $sdkUrl = 'https://go.microsoft.com/fwlink/?linkid=2389013'   # Windows 11 SDK 10.0.28000 official fwlink
+  $sdkExe = Join-Path $env:TEMP 'winsdksetup.exe'
+  $sdkArgs = @('/quiet', '/norestart')   # fully silent (Burn bundle publisher switch); full default SDK install incl. UCRT headers
+  Write-Host (L '  full command line that will run (elevated):' '  将以管理员执行的完整命令行：')
+  Write-Host "    winsdksetup.exe $($sdkArgs -join ' ')"
+  Write-Host (L '  download source (official Microsoft fwlink):' '  下载源（Microsoft 官方 fwlink）：')
+  Write-Host "    $sdkUrl"
+  $a = Read-Host ('  ' + (L 'download and install now? [y/N]' '立即下载并安装？[y/N]'))
+  if ($a -notmatch '^[yY]') { return }
+  Say ((L 'downloading' '下载中') + " winsdksetup.exe ...")
+  & curl.exe -sSfL -o $sdkExe $sdkUrl
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $sdkExe)) { SayErr (L 'download failed' '下载失败'); return }
+  Say ((L 'downloaded' '下载完成') + ": $sdkExe ($([math]::Round((Get-Item -LiteralPath $sdkExe).Length / 1MB, 1)) MB)")
+  $sha = (Get-FileHash -LiteralPath $sdkExe -Algorithm SHA256).Hash.ToLower()
+  # Verify this is a real PE executable, not an HTML error page (bad-fwlink guard).
+  # Never `exit` here: Do-WinSdkInstall runs in the menu's own process, so exit would
+  # close the whole menu. Return to the caller instead. Fix $exe -> $sdkExe too.
+  $fi = Get-Item -LiteralPath $sdkExe
+  if ($fi.Length -lt 200KB) {
+    SayErr ("downloaded file is suspiciously small ({0:N0} bytes); link may point to a page, not the installer" -f $fi.Length)
+    return
+  }
+  try {
+    $fs = [IO.File]::OpenRead($sdkExe)
+    try {
+      $br = New-Object IO.BinaryReader($fs)
+      $fs.Seek(0x3C, 'Begin') | Out-Null
+      $peOff = $br.ReadInt32()
+      $fs.Seek($peOff, 'Begin') | Out-Null
+      $peSig = $br.ReadUInt32()
+      $br.Close()
+    } finally { $fs.Close() }
+  } catch {
+    SayErr "could not read PE header from the downloaded installer: $($_.Exception.Message)"
+    return
+  }
+  if ($peSig -ne 0x00004550) {
+    SayErr 'downloaded file is not a PE executable (likely an HTML page); refusing to install'
+    SayErr "official downloads page: https://learn.microsoft.com/en-us/windows/apps/windows-sdk/downloads"
+    return
+  }
+  Say "  sha256: $sha"
+  # Three-tier execution, robust against ssh sessions and already-elevated shells:
+  #   1. already elevated  -> run the installer directly (no UAC consent needed)
+  #   2. remote/non-interactive (ssh) -> print the exact command for an elevated
+  #      window on the machine; -Verb RunAs can never show a prompt there.
+  #   3. interactive, not elevated -> -Verb RunAs (UAC prompt), real error printed on failure.
+  $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  $interactive = [Environment]::UserInteractive
+  if ($isAdmin) {
+    Say (L 'session is already elevated; running installer directly' '当前会话已是管理员，直接执行安装器...')
+    $p = Start-Process -FilePath $sdkExe -ArgumentList $sdkArgs -Wait -PassThru
+    $code = $p.ExitCode
+  } elseif (-not $interactive) {
+    Write-Host ''
+    Write-Host (L '  this session is remote (ssh): UAC cannot pop up here.' '  当前是远程会话（ssh）：这里弹不出 UAC。')
+    Write-Host (L '  open an elevated terminal ON THE MACHINE (Win+X -> Terminal (Admin)) and run:' '  在那台机器上开管理员终端（Win+X -> 终端(管理员)），运行：')
+    Write-Host ''
+    Write-Host "    & `"$sdkExe`" $($sdkArgs -join ' ')"
+    Write-Host ''
+    Write-Host (L '  after it finishes, re-run menu [6] to confirm the SDK is detected.' '  跑完后回菜单 [6] 确认 SDK 被检测到。')
+    return
+  } else {
+    Say (L 'installing (elevated; accept the UAC prompt)...' '正在安装（提权，请确认 UAC 弹窗）...')
+    try {
+      $p = Start-Process -FilePath $sdkExe -ArgumentList $sdkArgs -Verb RunAs -Wait -PassThru -ErrorAction Stop
+      $code = $p.ExitCode
+    } catch {
+      SayErr ((L 'elevation declined; installer kept at:' '未提权，安装包保留在：') + "  $sdkExe")
+      SayErr "  reason: $($_.Exception.Message)"
+      return
+    }
+  }
+  if ($code -eq 0 -or $code -eq 3010) {
+    Say ((L 'install finished (exit' '安装完成（exit') + " $code)")
+    # cleanup on success
+    Remove-Item -LiteralPath $sdkExe -Force -ErrorAction SilentlyContinue
+  } else {
+    SayErr ((L 'installer exit code' '安装器退出码') + " $code; installer kept at: $sdkExe")
+    return
+  }
+  # verify UCRT headers landed
+  $inc = @('C:\Program Files (x86)\Windows Kits\10\Include', 'C:\Program Files\Windows Kits\10\Include') |
+         Where-Object { Test-Path -LiteralPath $_ } |
+         ForEach-Object { Get-ChildItem -LiteralPath $_ -Directory -ErrorAction SilentlyContinue } |
+         Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'ucrt\corecrt.h') } |
+         Sort-Object Name -Descending | Select-Object -First 1
+  if ($inc) { Say ("Windows SDK UCRT headers: $($inc.FullName)") }
+  else { SayErr (L 'corecrt.h still missing after install; check winsdksetup logs in TEMP' '安装后仍找不到 corecrt.h；请检查 TEMP 里的 winsdksetup 日志') }
+}
+function Clear-InstallerResidue {
+  # remove leftovers of aborted toolchain installer runs (VS bootstrapper + dd_* logs)
+  $n = 0
+  foreach ($pat in @('vs_buildtools.exe', 'vs_buildtools*.exe', 'dd_*', 'vs_setup*.exe')) {
+    $hits = Get-ChildItem -LiteralPath $env:TEMP -Filter $pat -ErrorAction SilentlyContinue
+    foreach ($h in $hits) {
+      try { Remove-Item -LiteralPath $h.FullName -Force -ErrorAction Stop; $n++ } catch {}
+    }
+  }
+  if ($n -gt 0) { Say ((L 'cleaned {0} leftover file(s) from aborted installer runs (TEMP)' '已清理 {0} 个中断安装留下的残留文件（TEMP）') -f $n) }
+}
+# Refresh this menu session's environment from the registry (Machine + User PATH).
+# Every toolchain installer (Zig via curl, VS BuildTools, CUDA, Windows SDK, git via
+# winget) updates the registry or machine paths, but a running menu session keeps the
+# environment block it started with -- every Run-Child child inherits that stale block,
+# so freshly installed tools stay invisible to the toolchain check until this runs.
+function Update-SessionPath {
+  $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+  $userPath    = [Environment]::GetEnvironmentVariable('Path', 'User')
+  $env:Path = ($machinePath + ';' + $userPath).Trim(';')
+  Say (L 'session PATH refreshed from the registry (new tools visible in this session)' '本会话 PATH 已从注册表刷新（新装工具在本会话立即可见）')
+}
+
 function Do-ToolchainSetup {
+  Clear-InstallerResidue
   Write-Host ''
   Write-Host (L '  Install missing toolchain' '  安装缺失的工具链')
   Write-Host (L '    [1] auto (installs whatever is missing: Zig / VS BuildTools; CUDA link only)' '    [1] 自动（Zig / VS BuildTools；CUDA link only）')
   Write-Host (L '    [2] Zig 0.17.0 only (download + extract from ziglang.org)' '    [2] 只装 Zig 0.17.0 (ziglang.org)')
   Write-Host (L '    [3] VS2022 BuildTools only (silent official install; needs Run-as-Administrator)' '    [3] 只装 VS2022 BuildTools (admin)')
   Write-Host (L '    [4] CUDA Toolkit only (Windows ARM64, 13.4 / 13.5; official silent install)' '    [4] 只装 CUDA Toolkit (Windows ARM64, 13.4 / 13.5; 官方静默安装)')
+  Write-Host (L '    [5] Windows SDK standalone (UCRT headers; silent MSI, needs Run-as-Administrator)' '    [5] 单独安装 Windows SDK（UCRT 头；静默 MSI 安装，需管理员）')
+  Write-Host (L '    [6] Git for Windows (winget silent install; includes grep/sed/bash tools)' '    [6] 只装 Git for Windows (winget 静默安装; 自带 grep/sed/bash 工具)')
   Write-Host ('    [0] ' + (L 'back' '返回'))
   $c = (Read-Host ('  ' + (L 'choice' '选择'))).Trim()
   if ($c -eq '0' -or -not $c) { return }
@@ -324,26 +473,42 @@ function Do-ToolchainSetup {
     Write-Host (L '    Zig 0.17.0 .......... auto-downloaded from ziglang.org when missing' '    Zig 0.17.0 .......... ziglang.org official zip')
     Write-Host (L '    VS2022 BuildTools ... silent official install, needs Run-as-Administrator (manual command printed otherwise)' '    VS2022 BuildTools ... official silent install (admin required)')
     Write-Host (L '    CUDA Toolkit ........ official silent install (admin required), 13.4 / 13.5' '    CUDA Toolkit ........ 官方静默安装（需管理员），13.4 / 13.5')
+    Write-Host (L '    Git for Windows ..... winget silent install (choose it explicitly via [6]; [1] does not install git)' '    Git for Windows ..... winget 静默安装（用 [6] 显式选择；[1] 不装 git）')
     $a = Read-Host ('  ' + (L 'continue? [y/N]' '继续？ [y/N]'))
     if ($a -notmatch '^[yY]') { return }
     $args1 = @('-Stage', 'preflight') + @(Get-BuildZigArgs)
     $code = Run-Child (Join-Path $Root 'build.ps1') $args1
     Save-ZigDirToEnv ([int]$code) $args1
+    Update-SessionPath
     return
   }
   if ($c -eq '2') {
     $args1 = @('-Stage', 'preflight', '-InstallZig') + @(Get-BuildZigArgs)
     $code = Run-Child (Join-Path $Root 'build.ps1') $args1
     Save-ZigDirToEnv ([int]$code) $args1
+    Update-SessionPath
     return
   }
   if ($c -eq '3') {
     $args1 = @('-Stage', 'preflight', '-InstallVsBt')
     $code = Run-Child (Join-Path $Root 'build.ps1') $args1
+    Update-SessionPath
     return
   }
   if ($c -eq '4') {
     Do-CudaInstall
+    Update-SessionPath
+    return
+  }
+  if ($c -eq '5') {
+    Do-WinSdkInstall
+    Update-SessionPath
+    return
+  }
+  if ($c -eq '6') {
+    $args1 = @('-Stage', 'preflight', '-InstallGit')
+    $code = Run-Child (Join-Path $Root 'build.ps1') $args1
+    Update-SessionPath
     return
   }
   Say (L 'invalid choice' '无效选择')
@@ -430,7 +595,7 @@ while ($true) {
     '3' { Do-Restart; Write-Host ('[menu] ' + (L 'server restarted, back to the prompt' '服务已重启，返回命令行')); exit 0 }
     '2' { Do-Stop; Pause-Back }
     '4' { Do-Download; Pause-Back }
-    '5' { Do-Status }
+    '5' { Do-Status; Pause-Back }
     '6' { Do-ToolchainCheck; Pause-Back }
     '7' { Do-ToolchainSetup; Pause-Back }
     '8' { Do-Build; Pause-Back }

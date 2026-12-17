@@ -1,4 +1,4 @@
-﻿# Qwen3.8-Flash-Next NVFP4 — Windows 11 ARM64 移植版
+# Qwen3.8-Flash-Next NVFP4 — Windows 11 ARM64 移植版
 
 中文 | [English](README.en.md)
 
@@ -69,10 +69,7 @@ Windows 的 WDDM 通过页文件管理 GPU 可见的系统内存。模型约 95 
 
    安装包为 `cuda_13.4.3_windows_arm64.exe`（约 3.5 GB），装完重启，新开 PowerShell 运行 `nvcc --version`。
 
-`build.ps1` **不会自动安装 CUDA**；缺失时只打印上面的地址并停止。菜单 `[7]→[4]` 提供官方静默安装
-（下载官方安装包 → 提权 `-s -n` 静默安装 → 检测 nvcc 并把 `NVCC=` 路径写入 `.env_windows`），
-装完后**当前已打开的终端**需重开才能看到安装器写入的系统 `CUDA_PATH`/`PATH`；本仓库构建不依赖
-系统 PATH（走 `.env_windows` 持久化的 NVCC 路径），13.5 等非默认版本也由此自动被 `build.ps1` 采用。
+`build.ps1` **不会自动安装 CUDA**；缺失时只打印上面的地址并停止。
 
 ### 3. 基础工具、克隆仓库
 
@@ -222,19 +219,11 @@ build.ps1              一键构建入口（source→patches→runtime→video�
 build_skill.md         构建指南：工具链、pin 版本、分阶段命令、排错
 menu.ps1 / menu.bat    交互选单（双击 menu.bat）：启停 / 下载权重 / 状态 / 视频栈
 start.ps1 / stop.ps1   启动/停止服务，参数与 start.sh / stop.sh 一致
-                       （与 start.sh 的两处差异：① start.ps1 的启动内存准入更细
-                       ——除 cuMemGetInfo 显存预算外，还检查 Windows 系统提交
-                       额度（WDDM 以 commit 兜底 CUDA 分配，页文件不足会让加载
-                       中途失败），可 COMMIT_CHECK=0 关闭；② 上游 start.sh 在
-                       镜像/权重未就绪时自动调 scripts/prepare.sh（Docker 镜像
-                       构建 + checkpoint 下载校验），Windows 无 Docker，其职责
-                       由 build.ps1（原生构建）与 scripts\download-model.ps1
-                       （下载校验，菜单 [4]/[8] 驱动）分担，故无对应脚本）
 scripts/               config.ps1、banner.ps1、build.ps1、build-video.ps1、
                        build-gpl-video.ps1、download-model.ps1、
                        package-release.ps1、apply-patches.ps1 等
 patches/               上游 patches（0001..0005）
-patches/windows/       Windows 适配 patches（0001..0009，0009 为模型加载加速）
+patches/windows/       Windows 适配 patches（0001..0008）
 tools/                 检查与基准脚本
 docs/                  补充文档；docs/images/ 为 sparkDash 基准截图
 LICENSE / NOTICE / CREDITS.md   许可证与署名
@@ -250,7 +239,7 @@ LICENSE / NOTICE / CREDITS.md   许可证与署名
 | --- | --- |
 | 平台 | Windows 11 ARM64，RTX Spark / GB10，`sm_121` |
 | 工具链 | Zig 0.17.0；VS2022 BuildTools ARM64（MSVC 14.44.35207）；CUDA 13.4 nvcc |
-| 补丁 | `patches/windows/0001..0009` 从干净 TensorFold worktree 顺序应用通过；0009 为模型加载加速 |
+| 补丁 | `patches/windows/0001..0008` 从干净 TensorFold worktree 顺序应用通过 |
 | 完整构建 | 20 线程约 10.5 分钟；产物 `tensorfold-native.exe` 49,364,224 字节；PE machine `0xaa64`（ARM64） |
 | `capabilities --json` | `engine=zig`，`version=1.2.7`，`chip=nvidia-sm121`，`backends=cuda` |
 | 可选库 | turbojpeg / libwebp / pdfium / tfgrammar 均 `found=true`；turbojpeg / libwebp `usable=true` |
@@ -346,20 +335,13 @@ LICENSE / NOTICE / CREDITS.md   许可证与署名
 
 ![sparkDash 工具评测](docs/images/sparkdash-tool-eval.png)
 
-### D. 模型加载启动加速（`patches/windows/0009`，2026-12-16）
+## 更新日志
 
-只优化权重加载/启动，不改变模型权重、推理结果或解码路径。上游配方 `patches/0014-flashnext-load-startup.patch` 是一份合并后的单一 patch，同时包含 Linux 与 Windows 分支且不触碰 macOS/其他平台代码；Windows 侧 `patches/windows/0009-flashnext-load-startup.patch` 只是它在 Windows 适配基线上的 rebase，由 `scripts/apply-patches.ps1` 幂等应用，不作为独立上游 PR。
+### 2026-12-17
 
-| 项目 | 结果 |
-| --- | --- |
-| 冷加载（清缓存后，日志 `loaded in Xs`） | 基线 63.6 s → **28.5 s / 28.4 s**（最终 native 二进制，两轮） |
-| 最终二进制 | `tensorfold\dist\native\bin\tensorfold-native.exe`，49,947,648 字节，MD5 `6e520c2a76b91d9e633178477b718c51` |
-| 冒烟 | `Reply with OK` → `OK`；`2+2` → `2 + 2 = 4`；token sha `9b3560a21927` / `75fddbac1ad4` |
-| 构建 | RTX Spark 本机 Windows ARM64 native：`scripts\build.ps1 -SkipVideo -NoClean -SkipPatches`（Zig 0.17.0 / MSVC ARM64 / CUDA 13.4 nvcc），未使用 cross compile、未使用 Docker |
-
-冷测使用**项目外的临时工具（不入库）**：经 `NtSetSystemInformation(SystemMemoryListInformation)` 清工作集、modified list、standby list，并调用 `SetSystemFileCacheSize(-1,-1,0)`（实测 standby 从约 16.9 GiB 降到约 0.08 GiB）；再由编排脚本执行停服 → 清缓存 → sleep 5 → `start.ps1` → 解析 `loaded in` → 冒烟 → 每轮后停服。清缓存刻意**不**并入 `start.ps1`，正常启动不清空系统缓存。只报告日志中的 `loaded in Xs`，不采用 `start.ps1` 端到端的 `Loaded in 32s`。
-
-平台自适应要点：Linux 保留 `O_DIRECT` + `MADV_WILLNEED`/`MADV_DONTNEED`/`MADV_RANDOM`；Windows 用 `CreateFileW(FILE_FLAG_NO_BUFFERING)` + `ReadFile`，EINVAL 时重开 buffered 文件，gather reader 由 Linux 的 4 提升到 8，读预取/工作集释放改用 `PrefetchVirtualMemory`/`VirtualUnlock`。A/B 实测：关闭直读 `TF_LOAD_DIRECT=0` 退化到 111.3 s；4 readers 为 29.3/29.0 s，8 readers 为 28.4/28.5 s（最终复测 28.5/28.4 s）。
+- 模型加载加速：冷加载耗时从基线 63.6 s 降到 28.5 s，加载速度是基线的 2.2 倍（快 123%）；最终 native 二进制两轮 28.5/28.4 s。只改权重加载/启动，不动模型权重、推理结果与解码路径。Windows 侧用 `CreateFileW(FILE_FLAG_NO_BUFFERING)` + `ReadFile` 直读，gather reader 由 4 提到 8；关掉直读（`TF_LOAD_DIRECT=0`）退化到 111.3 s。
+- 同步上游：合入 MiaAI-Lab 上游 0006–0014 系列 patch（tensor-core QSA 打分、DeltaNet 分块预填充、prompt n-gram 预读、bf16 MoE slots 等），Windows 适配补丁链扩为 `patches/windows/0001..0014` + `0015-windows-adaptation`。上游 DGX OS / Docker 路径的原始结果见 `README.upstream.md`。
+- 数据仅来自一台 RTX Spark（Windows 11 ARM64）的 native 构建，未做跨平台外推。
 
 ## 许可
 

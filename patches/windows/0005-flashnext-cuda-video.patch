@@ -44,7 +44,7 @@
              error.BadImageGrid, error.BadImagePatches, error.BadImagePlaceholders => "image rows do not match the prompt placeholders",
              error.NoVisionTower, error.BadVisionWidth, error.UnsupportedQwenVision => "unsupported Flash Next Qwen-VL tower configuration",
 +            error.VideoTooShort, error.VideoTooLarge, error.BadVideo => "the video could not be sampled into the tower's grid: too short, too large or unreadable",
-+            error.VideoLibraryUnavailable => "video input needs libtfvideo.dll (FFmpeg 9.0.2) reachable on the loader path",
++            error.VideoLibraryUnavailable => "video input needs libtfvideo.so (FFmpeg 9.0.2) reachable on the loader path",
              else => core.qwen_vl.geometry.problem(err),
          };
      }

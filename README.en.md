@@ -384,6 +384,14 @@ benchmarked with [sparkDash](https://github.com/MiaAI-Lab/sparkDash) in `Open ·
 
 ![sparkDash tool evaluation](docs/images/sparkdash-tool-eval.png)
 
+## Changelog
+
+### 2026-12-17
+
+- Model load acceleration: cold load dropped from a 63.6 s baseline to 28.5 s, so loading is 2.2x as fast (123% faster); the final native binary measured 28.5/28.4 s over two runs. Only weight loading and startup changed -- model weights, inference results and the decode path are untouched. On Windows this uses `CreateFileW(FILE_FLAG_NO_BUFFERING)` + `ReadFile` direct reads with the gather-reader count raised from 4 to 8; disabling direct reads (`TF_LOAD_DIRECT=0`) falls back to 111.3 s.
+- Upstream sync: merged the MiaAI-Lab 0006-0014 patch series (tensor-core QSA scores, chunkwise DeltaNet prefill, prompt n-gram read-ahead, bf16 MoE slots, among others). The Windows patch chain now spans `patches/windows/0001..0014` plus `0015-windows-adaptation`. Upstream DGX OS / Docker results remain in `README.upstream.md`.
+- Numbers are from a single native build on one RTX Spark (Windows 11 ARM64); no cross-platform extrapolation.
+
 ## License
 
 - This repository follows the upstream MIT license (`LICENSE`, `NOTICE`, `CREDITS.md`).
